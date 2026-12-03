@@ -751,10 +751,22 @@ version-%:
 version:
 	@./tools/mkversion.sh
 
-# If the builder hasn't run `make version-maj-min-tiny` then assume we're building git and 
+# If the builder hasn't run `make version-maj-min-tiny` then assume we're building git and
 # generate it as a git based on the requested timestamp (or now)
+#
+# By default version.c is made once and then kept.  Building with VERSION_EACH_BUILD=1
+# (`make VERSION_EACH_BUILD=1`, or in the environment) checks it on every build
+# instead, so a git build names the commit it was built from, with -dirty when
+# tracked files are modified.  A version made by `make version-maj-min-tiny` (or a
+# release) is kept as it is, and version.c is only rewritten when it changes, so a
+# build with nothing to do relinks nothing
+ifeq ($(VERSION_EACH_BUILD),1)
+version.c: FORCE
+	@./tools/mkversion.sh --auto "$(BUILD_DATE)"
+else
 version.c:
 	./tools/mkversion.sh "$(BUILD_DATE)"
+endif
 
 # This is no longer a special thing but keep it separate for now
 version.c.o : version.c version.c.d
