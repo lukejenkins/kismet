@@ -246,6 +246,8 @@ kis_database_logfile::kis_database_logfile():
     rotate_watch_timer = -1;
     rotate_warned = 0;
     transaction_timer = -1;
+    commit_interval_s = 10;
+    last_checkpoint = std::chrono::steady_clock::time_point{};
     in_transaction_sync = false;
 
     journal_cfg = kismetdb_journal::journal_mode::wal;
@@ -325,7 +327,8 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
 
     check_log_dir(in_path);
 
-    // Go into transactional mode where we only commit every 10 seconds.  Each file, rotated
+    // Go into transactional mode where we only commit every kis_log_commit_interval
+    // seconds.  Each file, rotated
     // ones too, tries WAL when it's configured, and falls back to persist on its own.
     journal_cfg = journal_opt();
     log_ephemeral =
@@ -363,8 +366,17 @@ bool kis_database_logfile::open_log(const std::string& in_template, const std::s
     commit_report.reset();
     begin_report.succeeded();
 
+    // Whatever was logged since the last commit is lost if the server is killed, so a
+    // shorter interval loses less; in WAL mode a commit is cheap, the checkpoint isn't, and
+    // checkpoints stay on their own interval
+    commit_interval_s = Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_commit_interval", 10);
+    if (commit_interval_s < 1)
+        commit_interval_s = 1;
+    if (commit_interval_s > 60)
+        commit_interval_s = 60;
+
     transaction_timer =
-        timetracker->register_timer(SERVER_TIMESLICES_SEC * 10, NULL, 1,
+        timetracker->register_timer(SERVER_TIMESLICES_SEC * commit_interval_s, NULL, 1,
             [this](int) -> int {
             transaction_tick();
             return 1;
@@ -1208,9 +1220,10 @@ int64_t kis_database_logfile::page_size() {
     return p;
 }
 
-// Every 10 s: commit and begin the next transaction.  In WAL mode the second connection copies
-// the bulk of the WAL while writers carry on, then the writer copies the rest between two
-// transactions, the only point the WAL can start over.
+// Every kis_log_commit_interval seconds: commit and begin the next transaction.  In WAL mode,
+// at most every checkpoint_interval, the second connection copies the bulk of the WAL while
+// writers carry on, then the writer copies the rest between two transactions, the only point
+// the WAL can start over.
 void kis_database_logfile::transaction_tick() {
     using namespace kismetdb_journal;
 
@@ -1288,7 +1301,12 @@ void kis_database_logfile::transaction_tick() {
     if (watch != nullptr && watch->check(false))
         report_moved(*watch);
 
-    if (journal == journal_mode::wal && first.commit.state != commit_state::held) {
+    const auto checkpoint_due =
+        std::chrono::steady_clock::now() - last_checkpoint >= checkpoint_interval;
+
+    if (journal == journal_mode::wal && first.commit.state != commit_state::held &&
+            checkpoint_due) {
+        last_checkpoint = std::chrono::steady_clock::now();
         bool taken;
         {
             std::lock_guard<std::mutex> lk(checkpoint_mutex);
@@ -1332,7 +1350,7 @@ void kis_database_logfile::transaction_tick() {
             case commit_state::held: {
                 commit_fail_path = path;
                 auto n = commit_report.held(now);
-                const auto unsaved = std::chrono::duration_cast<std::chrono::seconds>(r.held).count() + 10;
+                const auto unsaved = std::chrono::duration_cast<std::chrono::seconds>(r.held).count() + commit_interval_s;
 
                 if (r.dropped) {
                     _MSG_ERROR("The kismetdb log '{}' couldn't be saved for {} seconds ({}), and "
@@ -1357,7 +1375,8 @@ void kis_database_logfile::transaction_tick() {
                         "stops saving in persist mode; Kismet keeps the data in memory until "
                         "that program finishes, for up to " + std::to_string(max_hold.count()) +
                         " seconds." :
-                        "Kismet keeps the data and tries again every 10 seconds.");
+                        fmt::format("Kismet keeps the data and tries again every {} "
+                            "seconds.", commit_interval_s));
                 break;
             }
             case commit_state::lost: {
@@ -1365,8 +1384,8 @@ void kis_database_logfile::transaction_tick() {
                 auto n = commit_report.lost(now);
                 if (n > 0)
                     _MSG_ERROR("The kismetdb log '{}' couldn't save, and lost, what was logged "
-                            "in the last 10 seconds ({} time{} since the last message): {}", path,
-                            n, n == 1 ? "" : "s", r.commit.err);
+                            "in the last {} seconds ({} time{} since the last message): {}", path,
+                            commit_interval_s, n, n == 1 ? "" : "s", r.commit.err);
                 break;
             }
         }

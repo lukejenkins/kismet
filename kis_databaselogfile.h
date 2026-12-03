@@ -419,9 +419,13 @@ protected:
     int insert_data(const db_data_row& row);
 
     // Keep track of our commit cycles; to avoid thrashing the filesystem with
-    // commit state we run a 10 second transaction commit loop
+    // commit state we commit on a timer, every kis_log_commit_interval seconds (10 by
+    // default).  A WAL checkpoint, the costly part, runs at most every checkpoint_interval.
     kis_mutex transaction_mutex;
     int transaction_timer;
+    unsigned int commit_interval_s;
+    static constexpr std::chrono::seconds checkpoint_interval{10};
+    std::chrono::steady_clock::time_point last_checkpoint;
 
     // kis_log_journal_mode, and the mode the current file got; WAL falls back to persist
     // when sqlite can't use it
