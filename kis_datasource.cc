@@ -4882,6 +4882,22 @@ void kis_datasource::register_fields() {
 
 }
 
+// Seconds before re-opening a source after its Nth error in a row.  By default a
+// fixed 5 seconds; with source_retry_max_delay (max_s) set above 5, the wait starts at
+// 5 and doubles per failure up to max_s, so a source that can't be opened isn't
+// retried every 5 seconds for as long as Kismet runs.
+static unsigned int source_retry_delay_s(unsigned int failures, unsigned int max_s) {
+    unsigned int delay = 5;
+
+    for (unsigned int i = 1; i < failures && delay < max_s; i++)
+        delay *= 2;
+
+    if (delay > max_s)
+        delay = max_s;
+
+    return delay > 5 ? delay : 5;
+}
+
 void kis_datasource::handle_source_error() {
     kis_lock_guard<kis_mutex> lk(ext_mutex, "datasouce handle_source_error");
 
@@ -4942,10 +4958,16 @@ void kis_datasource::handle_source_error() {
         inc_int_source_retry_attempts(1);
         inc_int_source_total_retry_attempts(1);
 
+        auto max_delay = Globalreg::globalreg->kismet_config->fetch_opt_uint("source_retry_max_delay", 5);
+        if (max_delay > 3600)
+            max_delay = 3600;
+        auto delay = source_retry_delay_s(get_source_retry_attempts(), max_delay);
+
         // Notify about it
         auto alrt = fmt::format("Source {} ({}) has encountered an error ({}) "
-            "Kismet will attempt to re-open the source in 5 seconds.  ({} failures)",
-            get_source_name(), get_source_uuid(), get_source_error_reason(), get_source_retry_attempts());
+            "Kismet will attempt to re-open the source in {} seconds.  ({} failures)",
+            get_source_name(), get_source_uuid(), get_source_error_reason(), delay,
+            get_source_retry_attempts());
 
         std::shared_ptr<alert_tracker> alertracker =
             Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
@@ -4954,7 +4976,7 @@ void kis_datasource::handle_source_error() {
         _MSG(alrt, MSGFLAG_ERROR);
 
         // Set a new event to try to re-open the interface
-        error_timer_id = timetracker->register_timer(std::chrono::seconds(5), false, [this](int tid) -> int {
+        error_timer_id = timetracker->register_timer(std::chrono::seconds(delay), false, [this](int tid) -> int {
                 kis_lock_guard<kis_mutex> lk(ext_mutex, "datasource error_timer lambda");
 
                 if (get_source_retry() == false)
